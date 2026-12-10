@@ -96,7 +96,7 @@ def _cache_as_of(ticker, period):
 
 
 def _refresh_ohlcv_incremental(names, period, parent):
-    """沿用本地缓存，只下载还没有的交易日并合并写回。"""
+    """更新唯一日线（丢掉未收盘日 K，重叠回写并处理复权），再同步各周期文件。"""
     ordered = []
     seen = set()
     for name in names:

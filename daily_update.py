@@ -9,6 +9,10 @@ cache/pending_grok_alert.txt。Grok Bot 读到正文后发到对话里，再把�
 
 macOS 计划任务每天 07:00 和 18:10（本机时区）执行本脚本。
 07:00 赶上美股收盘，18:10 赶上港股收盘。
+
+行情只维护一份日线。写入前丢掉尚未收盘的日 K；增量会重下最近几个交易日，
+盘中快照只覆盖这个窗口，分红/拆股则把已存历史调整到新口径，再把 2y/5y/10y/max
+同步成这份日线的截取。更新结束后把一致性检查写到 cache/cache_consistency_report.json。
 """
 import argparse
 import json
@@ -16,6 +20,7 @@ from datetime import datetime
 
 import pandas as pd
 
+import price_cache
 import signal_presets as presets
 import tradingview_realization_v2 as tv
 
@@ -24,11 +29,11 @@ ALERT_PATH = tv.CACHE_DIR / "pending_grok_alert.txt"
 NONE_MARK = "NONE"
 
 
-PRICE_PERIODS = ("2y", "5y", "10y", "max")
+PRICE_PERIODS = price_cache.PRICE_PERIODS
 
 
 def cache_periods(ticker):
-    """该标的本地已有的价格缓存周期。没有默认周期时补上它，后面会新建一份。"""
+    """磁盘上已经有的 2y/5y/10y/max。刷新不再按这份列表分别追加。"""
     safe = tv.safe_chart_name(ticker)
     periods = [
         period for period in PRICE_PERIODS
@@ -44,76 +49,16 @@ def _cache_path(ticker, period):
 
 
 def read_cached(ticker, period):
-    """只读本地缓存，不联网。"""
-    path = _cache_path(ticker, period)
-    return tv._to_ohlcv(pd.read_csv(path, index_col=0, parse_dates=True))
+    """只读本地缓存，不联网。周期文件没有时从唯一日线截取。"""
+    return price_cache.read_period(ticker, period)
 
 
-def _download_new_bars(ticker, start):
-    """从 start 起向 Yahoo 请求一次日线增量。失败时抛出异常，由调用方记录。"""
-    raw = tv.yf.download(
-        ticker,
-        start=pd.Timestamp(start).date().isoformat(),
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-    )
-    if raw is None or raw.empty:
-        return pd.DataFrame()
-    new = tv._to_ohlcv(raw)
-    new.index = pd.to_datetime(new.index).tz_localize(None) if getattr(new.index, "tz", None) is not None else pd.to_datetime(new.index)
-    return new
-
-
-def refresh_caches(ticker):
-    """每个标的只向 Yahoo 请求一次：从各份缓存里最早的最后一天之后开始，
-    再把新增的行分别追加到该标的已有的每份缓存。不改写各份缓存原有的历史。"""
-    last = {}
-    errors = []
-    cached = {}
-    for period in cache_periods(ticker):
-        path = _cache_path(ticker, period)
-        if not path.is_file():
-            continue
-        try:
-            cached[period] = read_cached(ticker, period)
-        except Exception as exc:
-            errors.append(f"{period}: 读取缓存失败 {exc}")
-
-    if not cached:
-        # 本地没有任何缓存：只下载一次默认周期，存成默认周期的缓存。
-        try:
-            raw = tv.yf.download(ticker, period=tv.PERIOD, interval="1d", auto_adjust=True, progress=False)
-            df = tv._to_ohlcv(raw) if raw is not None and not raw.empty else pd.DataFrame()
-            if df.empty:
-                raise ValueError(f"no data for {ticker}")
-            tv.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            df.to_csv(_cache_path(ticker, tv.PERIOD))
-            last[tv.PERIOD] = pd.Timestamp(df.index[-1]).date().isoformat()
-        except Exception as exc:
-            errors.append(f"{tv.PERIOD}: {exc}")
-        return last, errors
-
-    lasts = {period: pd.Timestamp(df.index[-1]).normalize() for period, df in cached.items()}
-    inc_start = min(lasts.values()) + pd.Timedelta(days=1)
-    today = pd.Timestamp.today().normalize()
-    new = pd.DataFrame()
-    if inc_start <= today:
-        try:
-            new = _download_new_bars(ticker, inc_start)
-        except Exception as exc:
-            errors.append(f"下载失败，沿用本地缓存: {exc}")
-
-    for period, df in cached.items():
-        if not new.empty:
-            add = new[pd.to_datetime(new.index).normalize() > lasts[period]]
-            if not add.empty:
-                merged = pd.concat([df, add])
-                merged = merged[~merged.index.duplicated(keep="first")].sort_index()
-                merged.to_csv(_cache_path(ticker, period))
-                df = merged
-        last[period] = pd.Timestamp(df.index[-1]).date().isoformat()
-    return last, errors
+def refresh_caches(ticker, now=None, download=None):
+    """更新该标的的唯一日线，并同步 2y/5y/10y/max。下载失败时不改已有文件。"""
+    result = price_cache.refresh_ticker(ticker, now=now, download=download)
+    if result.notable:
+        print(f"[adjust] {ticker} {result.action} {result.detail}")
+    return result.last, result.errors
 
 
 def scan_params(ticker):
@@ -372,9 +317,11 @@ def run_update():
     failures = []
     for ticker in tickers:
         last, errors = refresh_caches(ticker)
-        if errors and tv.PERIOD not in last:
-            failures.append(f"{ticker}: {'; '.join(errors)}")
-            print(f"[fail] {ticker}: {'; '.join(errors)}")
+        if errors:
+            print(f"[warn] {ticker}: {'; '.join(errors)}")
+        if tv.PERIOD not in last:
+            failures.append(f"{ticker}: {'; '.join(errors) or '没有可用日线'}")
+            print(f"[fail] {ticker}: {'; '.join(errors) or '没有可用日线'}")
             continue
         try:
             rows = recent_signals(ticker)
@@ -391,18 +338,24 @@ def run_update():
     save_state(nxt)
     if previous is None:
         print(f"STATUS baseline signals_in_window={sum(len(v) for v in found.values())}")
-        return
-    if not new_rows:
+    elif not new_rows:
         print("STATUS no_new")
         if failures:
             print("failures: " + " | ".join(failures))
-        return
-    message = format_message(new_rows)
-    queue_alert(message)
-    print("STATUS new")
-    print(message, end="")
-    if failures:
-        print("failures: " + " | ".join(failures))
+    else:
+        message = format_message(new_rows)
+        queue_alert(message)
+        print("STATUS new")
+        print(message, end="")
+        if failures:
+            print("failures: " + " | ".join(failures))
+    _print_consistency()
+
+
+def _print_consistency():
+    report = price_cache.write_consistency_report()
+    for line in price_cache.format_consistency_log(report):
+        print(line)
 
 
 def self_test():
@@ -473,9 +426,13 @@ def main():
     parser = argparse.ArgumentParser(description="增量更新行情，并排队新的背离信号")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--ack", action="store_true", help="把待发送文件标成 NONE")
+    parser.add_argument("--check-cache", action="store_true", help="只检查缓存一致性，不下载")
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return
+    if args.check_cache:
+        _print_consistency()
         return
     if args.ack:
         ack_alert()
