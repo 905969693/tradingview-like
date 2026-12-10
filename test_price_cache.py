@@ -316,6 +316,19 @@ class TestRefresh(unittest.TestCase):
 
 
 class TestConsistency(unittest.TestCase):
+    def test_known_replicas_omit_abandoned_ratio_momentum(self):
+        self.assertFalse(any("ratio-momentum" in path.parts for path in price_cache.KNOWN_REPLICA_DIRS))
+        saved = price_cache.os.environ.get("PRICE_CACHE_REPLICAS")
+        price_cache.os.environ["PRICE_CACHE_REPLICAS"] = ""
+        try:
+            scanned = price_cache.replica_directories(include_known=True)
+        finally:
+            if saved is None:
+                price_cache.os.environ.pop("PRICE_CACHE_REPLICAS", None)
+            else:
+                price_cache.os.environ["PRICE_CACHE_REPLICAS"] = saved
+        self.assertFalse(any("ratio-momentum" in path.parts for path in scanned))
+
     def test_report_finds_planted_differences(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder) / "cache"

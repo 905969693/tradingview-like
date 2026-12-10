@@ -59,7 +59,6 @@ KNOWN_REPLICA_DIRS = (
     Path("/workspace/tradingview/cache"),
     Path("/workspace/cta/cache"),
     Path("/workspace/dual-momentum/cache"),
-    Path("/workspace/ratio-momentum/cache"),
     Path("/workspace/spy-z125-sma30/cache"),
 )
 
