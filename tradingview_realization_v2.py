@@ -176,44 +176,21 @@ def resample_ohlcv(df, rule="W-FRI", drop_partial=True):
         out = out.iloc[:-1]
     return out
 
-def load_ohlcv(ticker, period=PERIOD, use_cache=True):
-    """先读本地缓存；有缓存则只增量拉取新增交易日，合并去重后写回。"""
-    cache_path = CACHE_DIR / f"{safe_chart_name(ticker)}_{period}.csv"
-    if use_cache and cache_path.exists():
-        cached = _to_ohlcv(pd.read_csv(cache_path, index_col=0, parse_dates=True))
-        last = pd.Timestamp(cached.index[-1]).normalize()
-        inc_start = last + pd.Timedelta(days=1)
-        today = pd.Timestamp.today().normalize()
-        if inc_start <= today:
-            try:
-                new_raw = yf.download(
-                    ticker,
-                    start=inc_start.date().isoformat(),
-                    interval="1d",
-                    auto_adjust=True,
-                    progress=False,
-                )
-                new = _to_ohlcv(new_raw) if new_raw is not None and not new_raw.empty else pd.DataFrame()
-                if not new.empty:
-                    df = pd.concat([cached, new])
-                    df = df[~df.index.duplicated(keep="last")].sort_index()
-                else:
-                    df = cached
-            except Exception:
-                df = cached
-        else:
-            df = cached
-    else:
-        raw = yf.download(ticker, period=period, interval="1d", auto_adjust=True, progress=False)
-        df = _to_ohlcv(raw)
+def load_ohlcv(ticker, period=PERIOD, use_cache=True, now=None, download=None, cache_dir=None):
+    """读日线。有缓存时更新唯一日线（丢掉未收盘的当天、重叠回写、复权对齐），再按周期截取。
 
-    if df.empty:
-        raise ValueError(f"no data for {ticker}")
+    2y/5y/10y/max 不再各存一份独立历史。``use_cache=False`` 只下载请求的周期，不写缓存。
+    """
+    import price_cache
 
-    if use_cache:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        df.to_csv(cache_path)
-    return df
+    return price_cache.load_ohlcv(
+        ticker,
+        period=period,
+        use_cache=use_cache,
+        now=now,
+        download=download,
+        cache_dir=cache_dir,
+    )
 
 
 def add_indicators(df):
@@ -329,7 +306,11 @@ def td_current_counts(close, lookback=4):
 
 
 def market_session_close(ticker=None):
-    """该标的常规收盘所用的时区和整点小时。无法识别时按美股 16:00。"""
+    """该标的日 K 走完所用的时区和整点。无法识别时按美股 16:00。
+
+    外汇 ``=X`` 的 Yahoo 日线时间戳是 UTC 午夜，按 UTC 日历日切，不是纽约 17:00。
+    当天要到次日 00:00 UTC 才走完，收盘整点记为 24（次日零点）。
+    """
     name = str(ticker or "").upper().replace("-", "_")
     if name.endswith(".HK"):
         return "Asia/Hong_Kong", 16
@@ -342,15 +323,17 @@ def market_session_close(ticker=None):
     if name.endswith(".T"):
         return "Asia/Tokyo", 15
     if name.endswith("=X") or name.endswith("_X"):
-        return "America/New_York", 17
+        return "UTC", 24
     return "America/New_York", 16
 
 
 def drop_incomplete_daily_bar(df, now=None, ticker=None):
-    """若最后一根日 K 的日期仍处于该标的未收盘的常规交易日，则去掉。
+    """去掉末尾尚未走完的日 K。已经收盘的历史日，包括外汇的周日、周六，保留。
 
-    按标的交易所时区判断，不把已收盘的港股、新交所日 K 当成美股盘中半根。
-    Yahoo 增量更新在盘中可能写入当天半根，九转提醒只用已经走完的日 K。
+    股票按交易所时区的收盘整点。外汇按 UTC 日历日，不用纽约 17:00：
+    纽约 17:00 之后、00:00 UTC 之前，当天外汇 K 仍算未完成。
+    最后一根的日期晚于该时区的「今天」也去掉。UTC 已跨日而纽约还没跨日时，
+    外汇新的一天会比纽约日期超前，不能因为日期对不上就留下这根未走完的 K。
     """
     if df is None or len(df) == 0:
         return df
@@ -362,15 +345,21 @@ def drop_incomplete_daily_bar(df, now=None, ticker=None):
             now = now.tz_localize("Asia/Hong_Kong")
         else:
             now = now.tz_convert("UTC")
-    last = pd.Timestamp(df.index[-1]).tz_localize(None).normalize()
     zone, close_hour = market_session_close(ticker)
     local = now.tz_convert(zone)
-    if last != pd.Timestamp(local.date()):
-        return df
-    session_close = local.normalize() + pd.Timedelta(hours=close_hour)
-    if local < session_close:
-        return df.iloc[:-1]
-    return df
+    session_today = pd.Timestamp(local.date())
+    session_close = local.normalize() + pd.Timedelta(hours=int(close_hour))
+    out = df
+    while len(out):
+        last = pd.Timestamp(out.index[-1])
+        if last.tzinfo is not None:
+            last = last.tz_localize(None)
+        last = last.normalize()
+        if last > session_today or (last == session_today and local < session_close):
+            out = out.iloc[:-1]
+            continue
+        break
+    return out
 
 
 def bars_for_complete_session(daily_df, timeframe="日线", now=None, ticker=None):
