@@ -24,29 +24,95 @@ ALERT_PATH = tv.CACHE_DIR / "pending_grok_alert.txt"
 NONE_MARK = "NONE"
 
 
+PRICE_PERIODS = ("2y", "5y", "10y", "max")
+
+
 def cache_periods(ticker):
+    """该标的本地已有的价格缓存周期。没有默认周期时补上它，后面会新建一份。"""
     safe = tv.safe_chart_name(ticker)
-    prefix = f"{safe}_"
-    periods = []
-    if tv.CACHE_DIR.exists():
-        for path in sorted(tv.CACHE_DIR.glob(f"{safe}_*.csv")):
-            period = path.name[len(prefix):-4]
-            if period:
-                periods.append(period)
+    periods = [
+        period for period in PRICE_PERIODS
+        if (tv.CACHE_DIR / f"{safe}_{period}.csv").is_file()
+    ]
     if tv.PERIOD not in periods:
         periods.append(tv.PERIOD)
     return periods
 
 
+def _cache_path(ticker, period):
+    return tv.CACHE_DIR / f"{tv.safe_chart_name(ticker)}_{period}.csv"
+
+
+def read_cached(ticker, period):
+    """只读本地缓存，不联网。"""
+    path = _cache_path(ticker, period)
+    return tv._to_ohlcv(pd.read_csv(path, index_col=0, parse_dates=True))
+
+
+def _download_new_bars(ticker, start):
+    """从 start 起向 Yahoo 请求一次日线增量。失败时抛出异常，由调用方记录。"""
+    raw = tv.yf.download(
+        ticker,
+        start=pd.Timestamp(start).date().isoformat(),
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+    )
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    new = tv._to_ohlcv(raw)
+    new.index = pd.to_datetime(new.index).tz_localize(None) if getattr(new.index, "tz", None) is not None else pd.to_datetime(new.index)
+    return new
+
+
 def refresh_caches(ticker):
+    """每个标的只向 Yahoo 请求一次：从各份缓存里最早的最后一天之后开始，
+    再把新增的行分别追加到该标的已有的每份缓存。不改写各份缓存原有的历史。"""
     last = {}
     errors = []
+    cached = {}
     for period in cache_periods(ticker):
+        path = _cache_path(ticker, period)
+        if not path.is_file():
+            continue
         try:
-            df = tv.load_ohlcv(ticker, period=period)
-            last[period] = pd.Timestamp(df.index[-1]).date().isoformat()
+            cached[period] = read_cached(ticker, period)
         except Exception as exc:
-            errors.append(f"{period}: {exc}")
+            errors.append(f"{period}: 读取缓存失败 {exc}")
+
+    if not cached:
+        # 本地没有任何缓存：只下载一次默认周期，存成默认周期的缓存。
+        try:
+            raw = tv.yf.download(ticker, period=tv.PERIOD, interval="1d", auto_adjust=True, progress=False)
+            df = tv._to_ohlcv(raw) if raw is not None and not raw.empty else pd.DataFrame()
+            if df.empty:
+                raise ValueError(f"no data for {ticker}")
+            tv.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            df.to_csv(_cache_path(ticker, tv.PERIOD))
+            last[tv.PERIOD] = pd.Timestamp(df.index[-1]).date().isoformat()
+        except Exception as exc:
+            errors.append(f"{tv.PERIOD}: {exc}")
+        return last, errors
+
+    lasts = {period: pd.Timestamp(df.index[-1]).normalize() for period, df in cached.items()}
+    inc_start = min(lasts.values()) + pd.Timedelta(days=1)
+    today = pd.Timestamp.today().normalize()
+    new = pd.DataFrame()
+    if inc_start <= today:
+        try:
+            new = _download_new_bars(ticker, inc_start)
+        except Exception as exc:
+            errors.append(f"下载失败，沿用本地缓存: {exc}")
+
+    for period, df in cached.items():
+        if not new.empty:
+            add = new[pd.to_datetime(new.index).normalize() > lasts[period]]
+            if not add.empty:
+                merged = pd.concat([df, add])
+                merged = merged[~merged.index.duplicated(keep="first")].sort_index()
+                merged.to_csv(_cache_path(ticker, period))
+                df = merged
+        last[period] = pd.Timestamp(df.index[-1]).date().isoformat()
     return last, errors
 
 
@@ -86,7 +152,7 @@ def scan_params(ticker):
 
 def recent_signals(ticker, days=tv.SIGNAL_RECENT_DAYS):
     params = scan_params(ticker)
-    df = tv.add_indicators(tv.load_ohlcv(ticker, period=tv.PERIOD))
+    df = tv.add_indicators(read_cached(ticker, tv.PERIOD))
     bull_s = pd.Series(0, index=df.index)
     bear_s = pd.Series(0, index=df.index)
     for name in tv.INDICATORS:
